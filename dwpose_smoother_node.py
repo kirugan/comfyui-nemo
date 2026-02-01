@@ -20,35 +20,27 @@ _GLOBAL_LOCK = threading.Lock()
 
 
 class DWposeSmootherAndRender:
-    """
-    INPUT:  POSE_KEYPOINT (list/dict/str path)
-    OUTPUT: IMAGE batch (all frames), IMAGE preview (first), POSE_KEYPOINT (smoothed json obj)
-    """
-
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "POSE_KEYPOINT": ("POSE_KEYPOINT",),
                 "filter_extra_people": ("BOOLEAN", {"default": True}),
-                # --- BODY ---
                 "smooth_alpha_body": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 0.99, "step": 0.01}),
                 "gap_frames_body": ("INT", {"default": 12, "min": 0, "max": 100, "step": 1}),
                 "min_run_frames_body": ("INT", {"default": 2, "min": 1, "max": 60, "step": 1}),
-                # --- FACE/HANDS ---
                 "smooth_alpha_face_hands": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 0.99, "step": 0.01}),
                 "gap_frames_face_hands": ("INT", {"default": 8, "min": 0, "max": 100, "step": 1}),
                 "min_run_frames_face_hands": ("INT", {"default": 2, "min": 1, "max": 60, "step": 1}),
             }
         }
 
-    RETURN_TYPES = ("IMAGE", "POSE_KEYPOINT")
-    RETURN_NAMES = ("IMAGE", "POSE_KEYPOINT")
-
+    RETURN_TYPES = ("IMAGE", "POSE_KEYPOINT", "FLOAT")
+    RETURN_NAMES = ("IMAGE", "POSE_KEYPOINT", "SMOOTH_ALPHA_BODY")
     FUNCTION = "run"
     CATEGORY = "DWpose"
 
-    def run(self, POSE_KEYPOINT: Any, **kwargs):
+    def run(self, POSE_KEYPOINT, **kwargs):
         filter_extra_people = bool(kwargs.get("filter_extra_people", True))
 
         smooth_alpha_body = float(kwargs.get("smooth_alpha_body", 0.7))
@@ -61,21 +53,18 @@ class DWposeSmootherAndRender:
 
         data = _coerce_pose_keypoint_to_json_obj(POSE_KEYPOINT)
 
-        # --- override only requested params, keep everything else identical ---
         with _GLOBAL_LOCK:
             old = _snapshot_tunable_globals()
             try:
-                # BODY
                 globals()["ALPHA_BODY"] = smooth_alpha_body
+                globals()["SUPER_SMOOTH_ALPHA"] = smooth_alpha_body
                 globals()["MAX_GAP_FRAMES"] = gap_body
                 globals()["MIN_RUN_FRAMES"] = min_run_body
 
-                # FACE/HANDS dense
                 globals()["DENSE_SUPER_SMOOTH_ALPHA"] = smooth_alpha_dense
                 globals()["DENSE_MAX_GAP_FRAMES"] = gap_dense
                 globals()["DENSE_MIN_RUN_FRAMES"] = min_run_dense
 
-                # filtering people
                 globals()["FILTER_EXTRA_PEOPLE"] = filter_extra_people
 
                 smoothed = smooth_dwpose_json_obj(
@@ -87,25 +76,18 @@ class DWposeSmootherAndRender:
             finally:
                 _restore_tunable_globals(old)
 
-        # resolution from JSON
         w, h = _extract_canvas_wh(smoothed, default_w=720, default_h=1280)
 
-        frames_np: List[np.ndarray] = []
+        frames_np = []
         for fr in smoothed:
-            if isinstance(fr, dict):
-                people = fr.get("people", [])
-                if isinstance(people, list) and len(people) > 0 and isinstance(people[0], dict):
-                    img = _draw_pose_frame_full(w, h, people[0])
-                else:
-                    img = np.zeros((h, w, 3), dtype=np.uint8)
+            if isinstance(fr, dict) and fr.get("people"):
+                img = _draw_pose_frame_full(w, h, fr["people"][0])
             else:
                 img = np.zeros((h, w, 3), dtype=np.uint8)
             frames_np.append(img)
 
-        # to ComfyUI IMAGE: torch float32 [N,H,W,3] in 0..1
         frames_t = torch.from_numpy(np.stack(frames_np, axis=0)).float() / 255.0
-
-        return (frames_t, smoothed)
+        return (frames_t, smoothed, smooth_alpha_body)
 
 
 def _coerce_pose_keypoint_to_json_obj(pk: Any) -> List[Any]:
