@@ -66,7 +66,7 @@ class DWposeSmootherAndRender:
             old = _snapshot_tunable_globals()
             try:
                 # BODY
-                globals()["SUPER_SMOOTH_ALPHA"] = smooth_alpha_body
+                globals()["ALPHA_BODY"] = smooth_alpha_body
                 globals()["MAX_GAP_FRAMES"] = gap_body
                 globals()["MIN_RUN_FRAMES"] = min_run_body
 
@@ -174,8 +174,10 @@ BONE_MAX_FACTOR = 2.3
 TORSO_RADIUS_FACTOR = 4.0
 
 # EMA smoothing for BODY only (online)
-ALPHA_BODY = 0.40
-MAX_STEP_BODY = 13.0
+ALPHA_BODY = 0.70
+MAX_STEP_BODY = 60.0
+VEL_ALPHA = 0.45
+EPS = 0.3
 CONF_GATE_BODY = 0.20
 CONF_FLOOR_BODY = 0.00
 
@@ -471,9 +473,6 @@ def _smooth_body_pose(pose_arr: Optional[List[float]], state: BodyState) -> Opti
     if len(state.last_xy) != J:
         state.last_xy = [None] * J
         state.last_v = [(0.0, 0.0)] * J
-
-    VEL_ALPHA = 0.25
-    EPS = 1.0
 
     out: List[Tuple[float, float, float]] = []
 
@@ -1393,6 +1392,49 @@ def _zero_out_kps(arr: Optional[List[float]]) -> Optional[List[float]]:
     return out
 
 
+def _pin_hand_wrist_to_body(
+    p_out: Dict[str, Any],
+    *,
+    side: str,
+    conf_gate_body: float = 0.2,
+    conf_gate_hand: float = 0.2,
+) -> None:
+    # COCO18 wrists: right=4, left=7
+    if side == "right":
+        bw = 4
+        hk = "hand_right_keypoints_2d"
+    else:
+        bw = 7
+        hk = "hand_left_keypoints_2d"
+
+    pose = p_out.get("pose_keypoints_2d")
+    hand = p_out.get(hk)
+
+    if not (isinstance(pose, list) and isinstance(hand, list)):
+        return
+    if len(pose) < (bw * 3 + 3):
+        return
+    if len(hand) < 3:
+        return
+
+    # body wrist
+    bx, by, bc = float(pose[bw * 3 + 0]), float(pose[bw * 3 + 1]), float(pose[bw * 3 + 2])
+    if bc < conf_gate_body or (bx == 0.0 and by == 0.0):
+        return
+
+    # hand wrist (point 0)
+    hx, hy, hc = float(hand[0]), float(hand[1]), float(hand[2])
+    if hc < conf_gate_hand or (hx == 0.0 and hy == 0.0):
+        return
+
+    # pin hand wrist to body wrist
+    hand[0] = bx
+    hand[1] = by
+    hand[2] = float(min(hc, bc))
+
+    p_out[hk] = hand
+
+
 def _remove_short_presence_runs_kps_seq(
     seq: List[Optional[List[float]]],
     *,
@@ -1914,6 +1956,10 @@ def smooth_dwpose_json_obj(
             p_out["hand_right_keypoints_2d"] = chosen.get(
                 "hand_right_keypoints_2d", p_out.get("hand_right_keypoints_2d")
             )
+
+        # <-- ДОБАВЬ СЮДА
+        _pin_hand_wrist_to_body(p_out, side="left", conf_gate_body=CONF_GATE_BODY, conf_gate_hand=CONF_GATE_HAND)
+        _pin_hand_wrist_to_body(p_out, side="right", conf_gate_body=CONF_GATE_BODY, conf_gate_hand=CONF_GATE_HAND)
 
         if filter_extra_people:
             frame_out["people"] = [p_out]
