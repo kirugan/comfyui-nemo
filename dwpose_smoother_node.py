@@ -1392,12 +1392,13 @@ def _zero_out_kps(arr: Optional[List[float]]) -> Optional[List[float]]:
     return out
 
 
-def _pin_hand_wrist_to_body(
+def _pin_body_wrist_to_hand(
     p_out: Dict[str, Any],
     *,
     side: str,
     conf_gate_body: float = 0.2,
     conf_gate_hand: float = 0.2,
+    blend: float = 1.0,  # 1.0 = полностью верим hand, 0.5 = мягко
 ) -> None:
     # COCO18 wrists: right=4, left=7
     if side == "right":
@@ -1417,22 +1418,106 @@ def _pin_hand_wrist_to_body(
     if len(hand) < 3:
         return
 
-    # body wrist
-    bx, by, bc = float(pose[bw * 3 + 0]), float(pose[bw * 3 + 1]), float(pose[bw * 3 + 2])
-    if bc < conf_gate_body or (bx == 0.0 and by == 0.0):
-        return
-
-    # hand wrist (point 0)
+    # hand wrist (point 0) — это твой “истинный” wrist
     hx, hy, hc = float(hand[0]), float(hand[1]), float(hand[2])
     if hc < conf_gate_hand or (hx == 0.0 and hy == 0.0):
         return
 
-    # pin hand wrist to body wrist
-    hand[0] = bx
-    hand[1] = by
-    hand[2] = float(min(hc, bc))
+    bx, by, bc = float(pose[bw * 3 + 0]), float(pose[bw * 3 + 1]), float(pose[bw * 3 + 2])
 
-    p_out[hk] = hand
+    # если body wrist вообще невиден — просто ставим его в hand wrist
+    if bc < conf_gate_body or (bx == 0.0 and by == 0.0):
+        pose[bw * 3 + 0] = hx
+        pose[bw * 3 + 1] = hy
+        pose[bw * 3 + 2] = float(max(bc, min(hc, 0.9)))
+    else:
+        # мягкий бленд (можно 1.0)
+        nx = bx * (1.0 - blend) + hx * blend
+        ny = by * (1.0 - blend) + hy * blend
+        pose[bw * 3 + 0] = nx
+        pose[bw * 3 + 1] = ny
+        pose[bw * 3 + 2] = float(min(bc, hc))
+
+    p_out["pose_keypoints_2d"] = pose
+
+
+def _fix_elbow_using_wrist(p_out: Dict[str, Any], *, side: str, conf_gate: float = 0.2) -> None:
+    pose = p_out.get("pose_keypoints_2d")
+    if not isinstance(pose, list) or len(pose) % 3 != 0:
+        return
+
+    # COCO18
+    if side == "right":
+        sh, el, wr = 2, 3, 4
+    else:
+        sh, el, wr = 5, 6, 7
+
+    def get(j):
+        return float(pose[3 * j + 0]), float(pose[3 * j + 1]), float(pose[3 * j + 2])
+
+    def vis(x, y, c):
+        return c >= conf_gate and not (x == 0.0 and y == 0.0)
+
+    sx, sy, sc = get(sh)
+    ex, ey, ec = get(el)
+    wx, wy, wc = get(wr)
+
+    if not (vis(sx, sy, sc) and vis(wx, wy, wc)):
+        return  # нет плеча или кисти — некуда якорить
+
+    # текущие длины (если локоть валиден)
+    if vis(ex, ey, ec):
+        Lse = math.hypot(ex - sx, ey - sy)
+        Lew = math.hypot(wx - ex, wy - ey)
+    else:
+        # если локоть пропал — берём “типовые” пропорции от плечо-кисть
+        dsw = math.hypot(wx - sx, wy - sy)
+        if dsw < 1e-3:
+            return
+        Lse = 0.55 * dsw
+        Lew = 0.45 * dsw
+
+    # IK локтя как пересечение окружностей
+    dx = wx - sx
+    dy = wy - sy
+    d = math.hypot(dx, dy)
+    if d < 1e-6:
+        return
+
+    # clamp чтобы решение существовало
+    d2 = max(min(d, (Lse + Lew) - 1e-3), abs(Lse - Lew) + 1e-3)
+
+    a = (Lse * Lse - Lew * Lew + d2 * d2) / (2.0 * d2)
+    h2 = max(Lse * Lse - a * a, 0.0)
+    h = math.sqrt(h2)
+
+    ux = dx / d
+    uy = dy / d
+    px = sx + a * ux
+    py = sy + a * uy
+
+    rx = -uy
+    ry = ux
+
+    # два решения, выберем ближе к текущему локтю (если он валиден), иначе к середине
+    e1x, e1y = px + h * rx, py + h * ry
+    e2x, e2y = px - h * rx, py - h * ry
+
+    if vis(ex, ey, ec):
+        if math.hypot(e1x - ex, e1y - ey) <= math.hypot(e2x - ex, e2y - ey):
+            nx, ny = e1x, e1y
+        else:
+            nx, ny = e2x, e2y
+    else:
+        # нет подсказки — берём любой стабильный (например e1)
+        nx, ny = e1x, e1y
+
+    # применяем (conf не завышаем)
+    pose[3 * el + 0] = float(nx)
+    pose[3 * el + 1] = float(ny)
+    pose[3 * el + 2] = float(max(min(ec, 0.8), conf_gate))
+
+    p_out["pose_keypoints_2d"] = pose
 
 
 def _remove_short_presence_runs_kps_seq(
@@ -1957,9 +2042,15 @@ def smooth_dwpose_json_obj(
                 "hand_right_keypoints_2d", p_out.get("hand_right_keypoints_2d")
             )
 
-        # <-- ДОБАВЬ СЮДА
-        _pin_hand_wrist_to_body(p_out, side="left", conf_gate_body=CONF_GATE_BODY, conf_gate_hand=CONF_GATE_HAND)
-        _pin_hand_wrist_to_body(p_out, side="right", conf_gate_body=CONF_GATE_BODY, conf_gate_hand=CONF_GATE_HAND)
+        _pin_body_wrist_to_hand(
+            p_out, side="left", conf_gate_body=CONF_GATE_BODY, conf_gate_hand=CONF_GATE_HAND, blend=1.0
+        )
+        _pin_body_wrist_to_hand(
+            p_out, side="right", conf_gate_body=CONF_GATE_BODY, conf_gate_hand=CONF_GATE_HAND, blend=1.0
+        )
+
+        _fix_elbow_using_wrist(p_out, side="left", conf_gate=CONF_GATE_BODY)
+        _fix_elbow_using_wrist(p_out, side="right", conf_gate=CONF_GATE_BODY)
 
         if filter_extra_people:
             frame_out["people"] = [p_out]
