@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
+import pickle
 import threading
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import cv2
@@ -13,18 +13,24 @@ import torch
 
 
 # ============================================================
-# ComfyUI Node
+# ComfyUI Node (pose_data + PKL)
 # ============================================================
 
 _GLOBAL_LOCK = threading.Lock()
 
 
-class DWposeSmootherAndRender:
+class KPSSmoothPoseDataAndRender:
+    """
+    Сглаживание + рендер позы.
+    Вход: POSEDATA (как объект/dict; обычно приходит из TSLoadPoseDataPickle).
+    Выход: IMAGE (torch [T,H,W,3] float 0..1), POSEDATA (в том же формате, но сглаженный).
+    """
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "POSE_KEYPOINT": ("POSE_KEYPOINT",),
+                "pose_data": ("POSEDATA",),  # <-- ВАЖНО: именно POSEDATA
                 "filter_extra_people": ("BOOLEAN", {"default": True}),
                 "smooth_alpha_body": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 0.99, "step": 0.01}),
                 "gap_frames_body": ("INT", {"default": 12, "min": 0, "max": 100, "step": 1}),
@@ -35,12 +41,12 @@ class DWposeSmootherAndRender:
             }
         }
 
-    RETURN_TYPES = ("IMAGE", "POSE_KEYPOINT", "FLOAT")
-    RETURN_NAMES = ("IMAGE", "POSE_KEYPOINT", "SMOOTH_ALPHA_BODY")
+    RETURN_TYPES = ("IMAGE", "POSEDATA")  # <-- ВАЖНО: именно POSEDATA
+    RETURN_NAMES = ("IMAGE", "pose_data")
     FUNCTION = "run"
-    CATEGORY = "DWpose"
+    CATEGORY = "KPS"
 
-    def run(self, POSE_KEYPOINT, **kwargs):
+    def run(self, pose_data, **kwargs):
         filter_extra_people = bool(kwargs.get("filter_extra_people", True))
 
         smooth_alpha_body = float(kwargs.get("smooth_alpha_body", 0.7))
@@ -51,7 +57,13 @@ class DWposeSmootherAndRender:
         gap_dense = int(kwargs.get("gap_frames_face_hands", 8))
         min_run_dense = int(kwargs.get("min_run_frames_face_hands", 2))
 
-        data = _coerce_pose_keypoint_to_json_obj(POSE_KEYPOINT)
+        force_body_18 = bool(kwargs.get("force_body_18", False))
+
+        # если ты оставил эту функцию — ок, пусть остается
+        pose_data = _coerce_pose_data_to_obj(pose_data)
+
+        # pose_data -> frames_json_like
+        frames_json_like, meta_ref = _pose_data_to_kps_frames(pose_data, force_body_18=force_body_18)
 
         with _GLOBAL_LOCK:
             old = _snapshot_tunable_globals()
@@ -67,8 +79,8 @@ class DWposeSmootherAndRender:
 
                 globals()["FILTER_EXTRA_PEOPLE"] = filter_extra_people
 
-                smoothed = smooth_dwpose_json_obj(
-                    data,
+                smoothed_frames = smooth_KPS_json_obj(
+                    frames_json_like,
                     keep_face_untouched=False,
                     keep_hands_untouched=False,
                     filter_extra_people=filter_extra_people,
@@ -76,10 +88,13 @@ class DWposeSmootherAndRender:
             finally:
                 _restore_tunable_globals(old)
 
-        w, h = _extract_canvas_wh(smoothed, default_w=720, default_h=1280)
+        # frames_json_like -> pose_data (обратно в pose_metas)
+        out_pose_data = _kps_frames_to_pose_data(pose_data, smoothed_frames, meta_ref, force_body_18=force_body_18)
 
+        # render
+        w, h = _extract_canvas_wh(smoothed_frames, default_w=720, default_h=1280)
         frames_np = []
-        for fr in smoothed:
+        for fr in smoothed_frames:
             if isinstance(fr, dict) and fr.get("people"):
                 img = _draw_pose_frame_full(w, h, fr["people"][0])
             else:
@@ -87,35 +102,257 @@ class DWposeSmootherAndRender:
             frames_np.append(img)
 
         frames_t = torch.from_numpy(np.stack(frames_np, axis=0)).float() / 255.0
-        return (frames_t, smoothed, smooth_alpha_body)
+        return (frames_t, out_pose_data)
 
 
-def _coerce_pose_keypoint_to_json_obj(pk: Any) -> List[Any]:
+# ============================================================
+# PKL / pose_data IO
+# ============================================================
+
+
+class _PoseDummyObj:
+    def __init__(self, *a, **k):
+        pass
+
+    def __setstate__(self, state):
+        # поддержка dict и (dict, slotstate)
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+        elif isinstance(state, (list, tuple)) and len(state) == 2 and isinstance(state[0], dict):
+            self.__dict__.update(state[0])
+            if isinstance(state[1], dict):
+                self.__dict__.update(state[1])
+            else:
+                self.__dict__["_slotstate"] = state[1]
+        else:
+            self.__dict__["_state"] = state
+
+
+class _SafeUnpickler(pickle.Unpickler):
+    """
+    Безопасно грузим PKL из ComfyUI окружения:
+    - ремап numpy._core -> numpy.core
+    - неизвестные классы (WanAnimatePreprocess.*) превращаем в простые объекты с __dict__
+    """
+
+    def find_class(self, module, name):
+        # ремап внутренних путей numpy (частая проблема между версиями)
+        if module.startswith("numpy._core"):
+            module = module.replace("numpy._core", "numpy.core", 1)
+        if module.startswith("numpy._globals"):
+            module = module.replace("numpy._globals", "numpy", 1)
+
+        # конкретные классы метаданных (если встречаются)
+        if name in {"AAPoseMeta"}:
+            return _PoseDummyObj
+
+        try:
+            return super().find_class(module, name)
+        except Exception:
+            return _PoseDummyObj
+
+
+def _load_pose_data_pkl(path: str) -> Any:
+    with open(path, "rb") as f:
+        return _SafeUnpickler(f).load()
+
+
+def _coerce_pose_data_to_obj(pd: Any) -> Any:
     """
     Accepts:
-      - list (already DWpose json obj)
-      - dict with 'data' or 'frames'
-      - str path to json
-    Returns: list[frames]
+      - dict pose_data
+      - object with attributes like .pose_metas (AAPoseMeta-like)
+      - str path to .pkl
+      - dict wrapper with 'pose_data'
     """
-    if isinstance(pk, list):
-        return pk
-    if isinstance(pk, dict):
-        if "data" in pk and isinstance(pk["data"], list):
-            return pk["data"]
-        if "frames" in pk and isinstance(pk["frames"], list):
-            return pk["frames"]
-        # allow raw dwpose object stored directly
-        if "people" in pk:
-            return [pk]
-        raise ValueError("POSE_KEYPOINT dict format not recognized (expected 'data' or 'frames' list).")
-    if isinstance(pk, str):
-        with open(pk, "r", encoding="utf-8") as f:
-            obj = json.load(f)
-        if not isinstance(obj, list):
-            raise ValueError("POSE_KEYPOINT path JSON must be a list of frames.")
+    if isinstance(pd, str):
+        obj = _load_pose_data_pkl(pd)
         return obj
-    raise ValueError("POSE_KEYPOINT must be list/dict/or path string.")
+
+    if isinstance(pd, dict) and "pose_data" in pd:
+        return pd["pose_data"]
+
+    return pd
+
+
+# ============================================================
+# pose_data <-> JSON-like KPS frames
+# ============================================================
+
+
+def _as_attr(x: Any, key: str, default=None):
+    if isinstance(x, dict):
+        return x.get(key, default)
+    return getattr(x, key, default)
+
+
+def _set_attr(x: Any, key: str, value: Any):
+    if isinstance(x, dict):
+        x[key] = value
+    else:
+        setattr(x, key, value)
+
+
+def _xy_p_to_flat(xy: Optional[np.ndarray], p: Optional[np.ndarray]) -> Optional[List[float]]:
+    if xy is None:
+        return None
+    arr = np.asarray(xy)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        return None
+    N = arr.shape[0]
+    if p is None:
+        pp = np.ones((N,), dtype=np.float32)
+    else:
+        pp = np.asarray(p).reshape(-1)
+        if pp.shape[0] != N:
+            # если вдруг не совпали — подстрахуемся
+            pp = np.ones((N,), dtype=np.float32)
+
+    out: List[float] = []
+    for i in range(N):
+        out.extend([float(arr[i, 0]), float(arr[i, 1]), float(pp[i])])
+    return out
+
+
+def _flat_to_xy_p(flat: Optional[List[float]]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    if not isinstance(flat, list) or len(flat) % 3 != 0:
+        return None, None
+    N = len(flat) // 3
+    xy = np.zeros((N, 2), dtype=np.float32)
+    p = np.zeros((N,), dtype=np.float32)
+    for i in range(N):
+        xy[i, 0] = float(flat[3 * i + 0])
+        xy[i, 1] = float(flat[3 * i + 1])
+        p[i] = float(flat[3 * i + 2])
+    return xy, p
+
+
+def _pose_data_to_kps_frames(pose_data: Any, *, force_body_18: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Делает "как JSON" список кадров:
+      frame = {"people":[{pose_keypoints_2d, face_keypoints_2d, hand_left_keypoints_2d, hand_right_keypoints_2d}],
+               "canvas_width": W, "canvas_height": H}
+    meta_ref: ссылки на pose_metas + тип/доступ, чтобы правильно записать обратно.
+    """
+    pose_metas = _as_attr(pose_data, "pose_metas", None)
+    if pose_metas is None:
+        # иногда называют иначе
+        pose_metas = _as_attr(pose_data, "frames", None)
+
+    if pose_metas is None or not isinstance(pose_metas, list):
+        raise ValueError("pose_data does not contain 'pose_metas' list.")
+
+    frames: List[Dict[str, Any]] = []
+    for meta in pose_metas:
+        h = _as_attr(meta, "height", 1280)
+        w = _as_attr(meta, "width", 720)
+
+        kps_body = _as_attr(meta, "kps_body", None)
+        kps_body_p = _as_attr(meta, "kps_body_p", None)
+
+        kps_face = _as_attr(meta, "kps_face", None)
+        kps_face_p = _as_attr(meta, "kps_face_p", None)
+
+        kps_lhand = _as_attr(meta, "kps_lhand", None)
+        kps_lhand_p = _as_attr(meta, "kps_lhand_p", None)
+
+        kps_rhand = _as_attr(meta, "kps_rhand", None)
+        kps_rhand_p = _as_attr(meta, "kps_rhand_p", None)
+
+        # to flat
+        pose_flat = _xy_p_to_flat(kps_body, kps_body_p)
+        face_flat = _xy_p_to_flat(kps_face, kps_face_p)
+        lh_flat = _xy_p_to_flat(kps_lhand, kps_lhand_p)
+        rh_flat = _xy_p_to_flat(kps_rhand, kps_rhand_p)
+
+        if force_body_18 and isinstance(pose_flat, list) and len(pose_flat) >= 18 * 3:
+            pose_flat = pose_flat[: 18 * 3]
+
+        person = {
+            "pose_keypoints_2d": pose_flat if pose_flat is not None else [],
+            "face_keypoints_2d": face_flat if face_flat is not None else [],
+            "hand_left_keypoints_2d": lh_flat,
+            "hand_right_keypoints_2d": rh_flat,
+        }
+
+        frame = {"people": [person], "canvas_height": int(h), "canvas_width": int(w)}
+        frames.append(frame)
+
+    meta_ref = {
+        "pose_metas": pose_metas,
+        "len": len(pose_metas),
+    }
+    return frames, meta_ref
+
+
+def _kps_frames_to_pose_data(
+    pose_data_in: Any,
+    frames_kps: List[Dict[str, Any]],
+    meta_ref: Dict[str, Any],
+    *,
+    force_body_18: bool,
+) -> Any:
+    """
+    Записывает обратно сглаженные keypoints в pose_metas[*].kps_* / kps_*_p.
+    Остальные поля pose_data сохраняем.
+    """
+    out_pd = copy.deepcopy(pose_data_in)
+    pose_metas_out = _as_attr(out_pd, "pose_metas", None)
+    if pose_metas_out is None:
+        # fallback: вдруг другой ключ
+        pose_metas_out = meta_ref.get("pose_metas")
+
+    if pose_metas_out is None or not isinstance(pose_metas_out, list):
+        raise ValueError("Failed to locate pose_metas in output pose_data.")
+
+    T = min(len(pose_metas_out), len(frames_kps))
+    for t in range(T):
+        meta = pose_metas_out[t]
+        fr = frames_kps[t]
+        people = fr.get("people", []) if isinstance(fr, dict) else []
+        p0 = people[0] if people else None
+        if not isinstance(p0, dict):
+            continue
+
+        pose_flat = p0.get("pose_keypoints_2d")
+        face_flat = p0.get("face_keypoints_2d")
+        lh_flat = p0.get("hand_left_keypoints_2d")
+        rh_flat = p0.get("hand_right_keypoints_2d")
+
+        if force_body_18 and isinstance(pose_flat, list) and len(pose_flat) >= 18 * 3:
+            pose_flat = pose_flat[: 18 * 3]
+
+        body_xy, body_p = _flat_to_xy_p(pose_flat if isinstance(pose_flat, list) else None)
+        face_xy, face_p = _flat_to_xy_p(face_flat if isinstance(face_flat, list) else None)
+        lh_xy, lh_p = _flat_to_xy_p(lh_flat if isinstance(lh_flat, list) else None)
+        rh_xy, rh_p = _flat_to_xy_p(rh_flat if isinstance(rh_flat, list) else None)
+
+        if body_xy is not None and body_p is not None:
+            _set_attr(meta, "kps_body", body_xy.astype(np.float32, copy=False))
+            _set_attr(meta, "kps_body_p", body_p.astype(np.float32, copy=False))
+
+        if face_xy is not None and face_p is not None:
+            _set_attr(meta, "kps_face", face_xy.astype(np.float32, copy=False))
+            _set_attr(meta, "kps_face_p", face_p.astype(np.float32, copy=False))
+
+        if lh_xy is not None and lh_p is not None:
+            _set_attr(meta, "kps_lhand", lh_xy.astype(np.float32, copy=False))
+            _set_attr(meta, "kps_lhand_p", lh_p.astype(np.float32, copy=False))
+
+        if rh_xy is not None and rh_p is not None:
+            _set_attr(meta, "kps_rhand", rh_xy.astype(np.float32, copy=False))
+            _set_attr(meta, "kps_rhand_p", rh_p.astype(np.float32, copy=False))
+
+        # обновим width/height если нужно
+        if isinstance(fr, dict):
+            if "canvas_width" in fr:
+                _set_attr(meta, "width", int(fr["canvas_width"]))
+            if "canvas_height" in fr:
+                _set_attr(meta, "height", int(fr["canvas_height"]))
+
+    # обязательно положим pose_metas обратно
+    _set_attr(out_pd, "pose_metas", pose_metas_out)
+    return out_pd
 
 
 def _extract_canvas_wh(data: Any, default_w: int, default_h: int) -> Tuple[int, int]:
@@ -133,7 +370,7 @@ def _extract_canvas_wh(data: Any, default_w: int, default_h: int) -> Tuple[int, 
 
 
 # ============================================================
-# === START: smooth_dwpose_json.py logic (ported as-is)
+# === START: smooth_KPS_json.py logic (ported as-is)
 # ============================================================
 
 # --- Root+Scale carry (when torso disappears on close-up) ---
@@ -151,7 +388,7 @@ TRACK_MATCH_FACTOR = 3.0
 TRACK_MAX_FRAME_GAP = 32
 
 # --- Spatial outlier suppression ---
-SPATIAL_OUTLIER_FIX = True
+SPATIAL_OUTLIER_FIX = False
 BONE_MAX_FACTOR = 2.3
 TORSO_RADIUS_FACTOR = 4.0
 
@@ -199,6 +436,12 @@ DENSE_MIN_RUN_FRAMES = 2
 DENSE_MEDIAN3_ENABLED = True
 DENSE_SUPER_SMOOTH_ENABLED = True
 DENSE_SUPER_SMOOTH_ALPHA = 0.7
+
+# --- Limb-level gap fill for BODY (arms/legs) ---
+LIMB_GAP_FILL_ENABLED = True
+LIMB_MAX_GAP_FRAMES = 6
+LIMB_MIN_END_CONF = 0.20
+LIMB_MIN_VISIBLE_JOINTS = 2
 
 
 def _snapshot_tunable_globals() -> Dict[str, Any]:
@@ -261,6 +504,223 @@ def _sum_conf(arr: Optional[List[float]], sample_step: int = 1) -> float:
         if c > 0:
             s += c
     return s
+
+
+LIMBS = {
+    "right_arm": [2, 3, 4],
+    "left_arm": [5, 6, 7],
+    "right_leg": [8, 9, 10],
+    "left_leg": [11, 12, 13],
+}
+
+TORSO_ANCHORS = [1, 2, 5, 8, 11]  # шея, плечи, бедра
+
+
+def _torso_root_scale_from_pose_arr(
+    pose_arr: Optional[List[float]], *, conf_gate: float
+) -> Optional[Tuple[Tuple[float, float], float]]:
+    """
+    Root = среднее по видимым якорям торса, Scale = оценка torso scale (у тебя уже есть _estimate_torso_scale).
+    """
+    if not isinstance(pose_arr, list) or len(pose_arr) % 3 != 0:
+        return None
+    pose = _reshape_keypoints_2d(pose_arr)
+
+    pts = []
+    for j in TORSO_ANCHORS:
+        if j >= len(pose):
+            continue
+        x, y, c = pose[j]
+        if _is_valid_xyc(x, y, c) and c >= conf_gate and not (x == 0 and y == 0):
+            pts.append((float(x), float(y)))
+
+    if len(pts) < 2:
+        # fallback: твой body_center + torso scale
+        center = _body_center_from_pose(pose_arr)
+        s = _estimate_torso_scale(pose)
+        if center is None or s is None:
+            return None
+        return (center, float(s))
+
+    rx = sum(p[0] for p in pts) / len(pts)
+    ry = sum(p[1] for p in pts) / len(pts)
+    s = _estimate_torso_scale(pose)
+    if s is None or s <= 1e-6:
+        # fallback scale: bbox anchors
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        s = max(max(xs) - min(xs), max(ys) - min(ys))
+        if s <= 1e-6:
+            return None
+
+    return (rx, ry), float(s)
+
+
+def _is_joint_visible_flat(arr: List[float], j: int, conf_gate: float) -> bool:
+    x = float(arr[3 * j + 0])
+    y = float(arr[3 * j + 1])
+    c = float(arr[3 * j + 2])
+    return (c >= conf_gate) and not (x == 0 and y == 0)
+
+
+def _limb_present(arr: Optional[List[float]], limb_joints: List[int], *, conf_gate: float, min_visible: int) -> bool:
+    if not isinstance(arr, list) or len(arr) % 3 != 0:
+        return False
+    J = len(arr) // 3
+    cnt = 0
+    for j in limb_joints:
+        if j < J and _is_joint_visible_flat(arr, j, conf_gate):
+            cnt += 1
+    return cnt >= min_visible
+
+
+def _fill_short_limb_gaps_in_body_seq(
+    pose_seq: List[Optional[List[float]]],
+    *,
+    conf_gate: float,
+    max_gap: int,
+    min_end_conf: float,
+    min_visible_joints: int,
+) -> List[Optional[List[float]]]:
+    """
+    Заполняет короткие "дыры" целиком по конечности (arm/leg).
+    Интерполяция делается в нормализованных координатах торса (root+scale),
+    затем денормализация под каждый кадр пропуска.
+    """
+    if not pose_seq:
+        return pose_seq
+
+    # найдём J
+    J = None
+    for a in pose_seq:
+        if isinstance(a, list) and len(a) % 3 == 0 and len(a) > 0:
+            J = len(a) // 3
+            break
+    if J is None:
+        return pose_seq
+
+    out = [None if a is None else list(a) for a in pose_seq]
+    T = len(out)
+
+    # заранее посчитаем torso root/scale для каждого кадра (если можно)
+    torso_rs: List[Optional[Tuple[Tuple[float, float], float]]] = [None] * T
+    for t in range(T):
+        arr = out[t]
+        if isinstance(arr, list) and len(arr) == J * 3:
+            torso_rs[t] = _torso_root_scale_from_pose_arr(arr, conf_gate=conf_gate)
+
+    def get_xyc(arr: List[float], j: int) -> Tuple[float, float, float]:
+        return float(arr[3 * j + 0]), float(arr[3 * j + 1]), float(arr[3 * j + 2])
+
+    def set_xyc(arr: List[float], j: int, x: float, y: float, c: float) -> None:
+        arr[3 * j + 0] = float(x)
+        arr[3 * j + 1] = float(y)
+        arr[3 * j + 2] = float(c)
+
+    for limb_name, joints in LIMBS.items():
+        t = 0
+        while t < T:
+            # пропуск пока конечность "есть"
+            if _limb_present(out[t], joints, conf_gate=conf_gate, min_visible=min_visible_joints):
+                t += 1
+                continue
+
+            # старт провала
+            gap_start = t
+            while t < T and (not _limb_present(out[t], joints, conf_gate=conf_gate, min_visible=min_visible_joints)):
+                t += 1
+            gap_end = t  # первый кадр после провала (или T)
+
+            gap_len = gap_end - gap_start
+            if gap_len <= 0 or gap_len > max_gap:
+                continue
+
+            left = gap_start - 1
+            right = gap_end
+
+            if left < 0 or right >= T:
+                continue
+
+            a = out[left]
+            b = out[right]
+            if not (isinstance(a, list) and isinstance(b, list)):
+                continue
+
+            # левый/правый концы должны быть "достаточно валидными" по суставам конечности
+            def end_ok(arr: List[float]) -> bool:
+                ok = 0
+                for j in joints:
+                    if j >= J:
+                        continue
+                    x, y, c = get_xyc(arr, j)
+                    if c >= min_end_conf and not (x == 0 and y == 0):
+                        ok += 1
+                return ok >= min_visible_joints
+
+            if not (end_ok(a) and end_ok(b)):
+                continue
+
+            # подготовим нормализацию по торсу для концов
+            rs_a = torso_rs[left]
+            rs_b = torso_rs[right]
+
+            # если нет торса — fallback на “в пикселях”
+            use_norm = (rs_a is not None) and (rs_b is not None)
+
+            # нормализуем точки концов
+            def norm_point(x: float, y: float, rs) -> Tuple[float, float]:
+                (rx, ry), s = rs
+                return (x - rx) / s, (y - ry) / s
+
+            def denorm_point(nx: float, ny: float, rs) -> Tuple[float, float]:
+                (rx, ry), s = rs
+                return rx + nx * s, ry + ny * s
+
+            for k in range(gap_len):
+                tt = gap_start + k
+                arr_t = out[tt]
+                if not isinstance(arr_t, list) or len(arr_t) != J * 3:
+                    continue
+
+                r = (k + 1) / (gap_len + 1)  # 0..1
+
+                rs_t = torso_rs[tt] if use_norm else None
+
+                for j in joints:
+                    if j >= J:
+                        continue
+
+                    ax, ay, ac = get_xyc(a, j)
+                    bx, by, bc = get_xyc(b, j)
+
+                    # если сустав отсутствует в одном из концов — не трогаем
+                    if (ax == 0 and ay == 0) or ac < min_end_conf:
+                        continue
+                    if (bx == 0 and by == 0) or bc < min_end_conf:
+                        continue
+
+                    conf_fill = float(min(ac, bc))
+
+                    if use_norm and rs_t is not None:
+                        nax, nay = norm_point(ax, ay, rs_a)
+                        nbx, nby = norm_point(bx, by, rs_b)
+
+                        nx = nax + (nbx - nax) * r
+                        ny = nay + (nby - nay) * r
+
+                        x, y = denorm_point(nx, ny, rs_t)
+                    else:
+                        x = ax + (bx - ax) * r
+                        y = ay + (by - ay) * r
+
+                    # пишем только если в кадре сейчас сустав реально “пустой”
+                    cx, cy, cc = get_xyc(arr_t, j)
+                    if (cx == 0 and cy == 0) or cc < conf_gate:
+                        set_xyc(arr_t, j, x, y, max(conf_fill, conf_gate))
+
+                out[tt] = arr_t
+
+    return out
 
 
 def _body_center_from_pose(pose_arr: Optional[List[float]]) -> Optional[Tuple[float, float]]:
@@ -504,9 +964,6 @@ def _smooth_body_pose(pose_arr: Optional[List[float]], state: BodyState) -> Opti
 
             out.append((nx, ny, float(c)))
         else:
-            if j in ALLOW_DISAPPEAR_JOINTS:
-                out.append((float(x), float(y), float(c)))
-                continue
             out.append((float(x), float(y), float(c)))
 
     return _flatten_keypoints_2d(out)
@@ -836,68 +1293,6 @@ def _zero_lag_ema_pose_seq(
         bwd[t] = out
 
     return bwd
-
-
-def _root_scale_from_pose(
-    pose_arr: Optional[List[float]],
-    *,
-    conf_gate: float,
-) -> Optional[Tuple[Tuple[float, float], float]]:
-    if not isinstance(pose_arr, list) or len(pose_arr) % 3 != 0:
-        return None
-
-    kps = _reshape_keypoints_2d(pose_arr)
-
-    def vis(j: int) -> Optional[Tuple[float, float]]:
-        if j >= len(kps):
-            return None
-        x, y, c = kps[j]
-        if c >= conf_gate and not (x == 0 and y == 0):
-            return (x, y)
-        return None
-
-    pts = []
-    for j in [1, 2, 5, 8, 11]:
-        p = vis(j)
-        if p is not None:
-            pts.append(p)
-
-    if not pts:
-        for j in range(len(kps)):
-            p = vis(j)
-            if p is not None:
-                pts.append(p)
-        if not pts:
-            return None
-
-    rx = sum(p[0] for p in pts) / len(pts)
-    ry = sum(p[1] for p in pts) / len(pts)
-    root = (rx, ry)
-
-    def dist(a: int, b: int) -> Optional[float]:
-        pa = vis(a)
-        pb = vis(b)
-        if pa is None or pb is None:
-            return None
-        return math.hypot(pa[0] - pb[0], pa[1] - pb[1])
-
-    cands = []
-    for a, b in [(2, 5), (8, 11), (1, 8), (1, 11)]:
-        d = dist(a, b)
-        if d is not None and d > 1e-3:
-            cands.append(d)
-
-    if not cands:
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        span = max(max(xs) - min(xs), max(ys) - min(ys))
-        if span <= 1e-3:
-            return None
-        scale = float(span)
-    else:
-        scale = float(sum(cands) / len(cands))
-
-    return root, scale
 
 
 def _apply_root_scale(
@@ -1380,9 +1775,8 @@ def _pin_body_wrist_to_hand(
     side: str,
     conf_gate_body: float = 0.2,
     conf_gate_hand: float = 0.2,
-    blend: float = 1.0,  # 1.0 = полностью верим hand, 0.5 = мягко
+    blend: float = 1.0,
 ) -> None:
-    # COCO18 wrists: right=4, left=7
     if side == "right":
         bw = 4
         hk = "hand_right_keypoints_2d"
@@ -1400,20 +1794,17 @@ def _pin_body_wrist_to_hand(
     if len(hand) < 3:
         return
 
-    # hand wrist (point 0) — это твой “истинный” wrist
     hx, hy, hc = float(hand[0]), float(hand[1]), float(hand[2])
     if hc < conf_gate_hand or (hx == 0.0 and hy == 0.0):
         return
 
     bx, by, bc = float(pose[bw * 3 + 0]), float(pose[bw * 3 + 1]), float(pose[bw * 3 + 2])
 
-    # если body wrist вообще невиден — просто ставим его в hand wrist
     if bc < conf_gate_body or (bx == 0.0 and by == 0.0):
         pose[bw * 3 + 0] = hx
         pose[bw * 3 + 1] = hy
         pose[bw * 3 + 2] = float(max(bc, min(hc, 0.9)))
     else:
-        # мягкий бленд (можно 1.0)
         nx = bx * (1.0 - blend) + hx * blend
         ny = by * (1.0 - blend) + hy * blend
         pose[bw * 3 + 0] = nx
@@ -1428,7 +1819,6 @@ def _fix_elbow_using_wrist(p_out: Dict[str, Any], *, side: str, conf_gate: float
     if not isinstance(pose, list) or len(pose) % 3 != 0:
         return
 
-    # COCO18
     if side == "right":
         sh, el, wr = 2, 3, 4
     else:
@@ -1445,28 +1835,24 @@ def _fix_elbow_using_wrist(p_out: Dict[str, Any], *, side: str, conf_gate: float
     wx, wy, wc = get(wr)
 
     if not (vis(sx, sy, sc) and vis(wx, wy, wc)):
-        return  # нет плеча или кисти — некуда якорить
+        return
 
-    # текущие длины (если локоть валиден)
     if vis(ex, ey, ec):
         Lse = math.hypot(ex - sx, ey - sy)
         Lew = math.hypot(wx - ex, wy - ey)
     else:
-        # если локоть пропал — берём “типовые” пропорции от плечо-кисть
         dsw = math.hypot(wx - sx, wy - sy)
         if dsw < 1e-3:
             return
         Lse = 0.55 * dsw
         Lew = 0.45 * dsw
 
-    # IK локтя как пересечение окружностей
     dx = wx - sx
     dy = wy - sy
     d = math.hypot(dx, dy)
     if d < 1e-6:
         return
 
-    # clamp чтобы решение существовало
     d2 = max(min(d, (Lse + Lew) - 1e-3), abs(Lse - Lew) + 1e-3)
 
     a = (Lse * Lse - Lew * Lew + d2 * d2) / (2.0 * d2)
@@ -1481,7 +1867,6 @@ def _fix_elbow_using_wrist(p_out: Dict[str, Any], *, side: str, conf_gate: float
     rx = -uy
     ry = ux
 
-    # два решения, выберем ближе к текущему локтю (если он валиден), иначе к середине
     e1x, e1y = px + h * rx, py + h * ry
     e2x, e2y = px - h * rx, py - h * ry
 
@@ -1491,10 +1876,8 @@ def _fix_elbow_using_wrist(p_out: Dict[str, Any], *, side: str, conf_gate: float
         else:
             nx, ny = e2x, e2y
     else:
-        # нет подсказки — берём любой стабильный (например e1)
         nx, ny = e1x, e1y
 
-    # применяем (conf не завышаем)
     pose[3 * el + 0] = float(nx)
     pose[3 * el + 1] = float(ny)
     pose[3 * el + 2] = float(max(min(ec, 0.8), conf_gate))
@@ -1784,7 +2167,7 @@ def _smooth_dense_seq_anchored_to_body(
     return out
 
 
-def smooth_dwpose_json_obj(
+def smooth_KPS_json_obj(
     data: Any,
     *,
     keep_face_untouched: bool = True,
@@ -1836,17 +2219,15 @@ def smooth_dwpose_json_obj(
                 if c is not None:
                     prev_center = c
 
-    # BODY seq
     pose_seq: List[Optional[List[float]]] = []
     for p in chosen_people:
         pose_seq.append(p.get("pose_keypoints_2d") if isinstance(p, dict) else None)
 
-    if SPATIAL_OUTLIER_FIX:
-        pose_seq = [
-            _suppress_spatial_outliers_in_pose_arr(arr, conf_gate=CONF_GATE_BODY) if arr is not None else None
-            for arr in pose_seq
-        ]
+    # ============================================
+    # 🔥 ИСПРАВЛЕНИЕ: ИЗМЕНЕН ПОРЯДОК!
+    # ============================================
 
+    # 1) СНАЧАЛА gap fill (интерполяция пропущенных кадров)
     if GAP_FILL_ENABLED:
         pose_seq = _denoise_and_fill_gaps_pose_seq(
             pose_seq,
@@ -1855,6 +2236,14 @@ def smooth_dwpose_json_obj(
             max_gap=MAX_GAP_FRAMES,
         )
 
+    # 2) ПОТОМ spatial outlier fix (удаление выбросов)
+    if SPATIAL_OUTLIER_FIX:
+        pose_seq = [
+            _suppress_spatial_outliers_in_pose_arr(arr, conf_gate=CONF_GATE_BODY) if arr is not None else None
+            for arr in pose_seq
+        ]
+
+    # 3) Torso sync
     if TORSO_SYNC_ENABLED:
         pose_seq = _sync_group_appearances(
             pose_seq,
@@ -1863,6 +2252,7 @@ def smooth_dwpose_json_obj(
             lookahead=TORSO_LOOKAHEAD_FRAMES,
         )
 
+    # 4) Suppress isolated joints
     pose_seq = [
         (
             _suppress_isolated_joints_in_pose_arr(arr, conf_gate=CONF_GATE_BODY, keep=TORSO_JOINTS)
@@ -1872,13 +2262,25 @@ def smooth_dwpose_json_obj(
         for arr in pose_seq
     ]
 
+    # 4.5) Limb gap fill (arms/legs as whole chains)
+    if LIMB_GAP_FILL_ENABLED:
+        pose_seq = _fill_short_limb_gaps_in_body_seq(
+            pose_seq,
+            conf_gate=CONF_GATE_BODY,
+            max_gap=LIMB_MAX_GAP_FRAMES,
+            min_end_conf=LIMB_MIN_END_CONF,
+            min_visible_joints=LIMB_MIN_VISIBLE_JOINTS,
+        )
+
+    # 5) Median filter
     if MEDIAN3_ENABLED:
         pose_seq = _median3_pose_seq(pose_seq, conf_gate=CONF_GATE_BODY)
 
+    # 6) Super smooth (zero-lag EMA)
     if SUPER_SMOOTH_ENABLED:
         pose_seq = _zero_lag_ema_pose_seq(pose_seq, alpha=SUPER_SMOOTH_ALPHA, conf_gate=SUPER_SMOOTH_MIN_CONF)
 
-    # 7) root+scale carry
+    # 7) Root+scale carry (когда торс пропадает при closeup)
     if ROOTSCALE_CARRY_ENABLED:
         pose_seq = _carry_pose_when_torso_missing(
             pose_seq,
@@ -1888,7 +2290,7 @@ def smooth_dwpose_json_obj(
             min_anchors=CARRY_MIN_ANCHORS,
         )
 
-    # 8) force full hip pair
+    # 8) Force full hip pair
     pose_seq = _force_full_torso_pair(
         pose_seq,
         conf_gate=CARRY_CONF_GATE,
@@ -1899,7 +2301,7 @@ def smooth_dwpose_json_obj(
         always_fill_if_one_hip=True,
     )
 
-    # DENSE seq
+    # DENSE sequences (face/hands)
     face_seq: List[Optional[List[float]]] = []
     lh_seq: List[Optional[List[float]]] = []
     rh_seq: List[Optional[List[float]]] = []
@@ -2059,7 +2461,7 @@ def smooth_dwpose_json_obj(
 
 
 # ============================================================
-# === END: smooth_dwpose_json.py logic
+# === END: smooth_KPS_json.py logic
 # ============================================================
 
 
@@ -2067,7 +2469,6 @@ def smooth_dwpose_json_obj(
 # === START: render_pose_video.py logic (ported to frame render)
 # ============================================================
 
-# EXACT same list as your render file (BGR)
 OP_COLORS: List[Tuple[int, int, int]] = [
     (255, 0, 0),
     (255, 85, 0),
@@ -2300,3 +2701,16 @@ def _draw_pose_frame_full(
 # ============================================================
 # === END: render_pose_video.py logic
 # ============================================================
+
+
+# ============================================================
+# ComfyUI mappings
+# ============================================================
+
+NODE_CLASS_MAPPINGS = {
+    "TSPoseDataSmoother": KPSSmoothPoseDataAndRender,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "TSPoseDataSmoother": "KPS: Smooth + Render (pose_data/PKL)",
+}
