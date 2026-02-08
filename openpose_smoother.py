@@ -32,12 +32,13 @@ class KPSSmoothPoseDataAndRender:
             "required": {
                 "pose_data": ("POSEDATA",),  # <-- ВАЖНО: именно POSEDATA
                 "filter_extra_people": ("BOOLEAN", {"default": True}),
-                "smooth_alpha_body": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 0.99, "step": 0.01}),
-                "gap_frames_body": ("INT", {"default": 12, "min": 0, "max": 100, "step": 1}),
-                "min_run_frames_body": ("INT", {"default": 2, "min": 1, "max": 60, "step": 1}),
-                "smooth_alpha_face_hands": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 0.99, "step": 0.01}),
-                "gap_frames_face_hands": ("INT", {"default": 8, "min": 0, "max": 100, "step": 1}),
-                "min_run_frames_face_hands": ("INT", {"default": 2, "min": 1, "max": 60, "step": 1}),
+                # общий набор параметров сглаживания (вместо body + face_hands)
+                "smooth_alpha": ("FLOAT", {"default": 0.7, "min": 0.01, "max": 0.99, "step": 0.01}),
+                "gap_frames": ("INT", {"default": 12, "min": 0, "max": 100, "step": 1}),
+                "min_run_frames": ("INT", {"default": 2, "min": 1, "max": 60, "step": 1}),
+                # пороги отрисовки (в инпут добавляем body/hands, face НЕ добавляем)
+                "conf_thresh_body": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "conf_thresh_hands": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01}),
             }
         }
 
@@ -49,17 +50,18 @@ class KPSSmoothPoseDataAndRender:
     def run(self, pose_data, **kwargs):
         filter_extra_people = bool(kwargs.get("filter_extra_people", True))
 
-        smooth_alpha_body = float(kwargs.get("smooth_alpha_body", 0.7))
-        gap_body = int(kwargs.get("gap_frames_body", 12))
-        min_run_body = int(kwargs.get("min_run_frames_body", 2))
+        # общий набор
+        smooth_alpha = float(kwargs.get("smooth_alpha", 0.7))
+        gap_frames = int(kwargs.get("gap_frames", 12))
+        min_run_frames = int(kwargs.get("min_run_frames", 2))
 
-        smooth_alpha_dense = float(kwargs.get("smooth_alpha_face_hands", 0.7))
-        gap_dense = int(kwargs.get("gap_frames_face_hands", 8))
-        min_run_dense = int(kwargs.get("min_run_frames_face_hands", 2))
+        # пороги рендера
+        conf_thresh_body = float(kwargs.get("conf_thresh_body", 0.20))
+        conf_thresh_hands = float(kwargs.get("conf_thresh_hands", 0.50))
+        conf_thresh_face = 0.20  # <- НЕ добавляем в INPUT, но фиксируем как ты просил
 
         force_body_18 = bool(kwargs.get("force_body_18", False))
 
-        # если ты оставил эту функцию — ок, пусть остается
         pose_data = _coerce_pose_data_to_obj(pose_data)
 
         # pose_data -> frames_json_like
@@ -68,14 +70,16 @@ class KPSSmoothPoseDataAndRender:
         with _GLOBAL_LOCK:
             old = _snapshot_tunable_globals()
             try:
-                globals()["ALPHA_BODY"] = smooth_alpha_body
-                globals()["SUPER_SMOOTH_ALPHA"] = smooth_alpha_body
-                globals()["MAX_GAP_FRAMES"] = gap_body
-                globals()["MIN_RUN_FRAMES"] = min_run_body
+                # BODY
+                globals()["ALPHA_BODY"] = smooth_alpha
+                globals()["SUPER_SMOOTH_ALPHA"] = smooth_alpha
+                globals()["MAX_GAP_FRAMES"] = gap_frames
+                globals()["MIN_RUN_FRAMES"] = min_run_frames
 
-                globals()["DENSE_SUPER_SMOOTH_ALPHA"] = smooth_alpha_dense
-                globals()["DENSE_MAX_GAP_FRAMES"] = gap_dense
-                globals()["DENSE_MIN_RUN_FRAMES"] = min_run_dense
+                # FACE+HANDS (dense) тоже от общего набора
+                globals()["DENSE_SUPER_SMOOTH_ALPHA"] = smooth_alpha
+                globals()["DENSE_MAX_GAP_FRAMES"] = gap_frames
+                globals()["DENSE_MIN_RUN_FRAMES"] = min_run_frames
 
                 globals()["FILTER_EXTRA_PEOPLE"] = filter_extra_people
 
@@ -96,7 +100,14 @@ class KPSSmoothPoseDataAndRender:
         frames_np = []
         for fr in smoothed_frames:
             if isinstance(fr, dict) and fr.get("people"):
-                img = _draw_pose_frame_full(w, h, fr["people"][0])
+                img = _draw_pose_frame_full(
+                    w,
+                    h,
+                    fr["people"][0],
+                    conf_thresh_body=conf_thresh_body,
+                    conf_thresh_hands=conf_thresh_hands,
+                    conf_thresh_face=conf_thresh_face,
+                )
             else:
                 img = np.zeros((h, w, 3), dtype=np.uint8)
             frames_np.append(img)
@@ -388,7 +399,7 @@ TRACK_MATCH_FACTOR = 3.0
 TRACK_MAX_FRAME_GAP = 32
 
 # --- Spatial outlier suppression ---
-SPATIAL_OUTLIER_FIX = False
+SPATIAL_OUTLIER_FIX = True
 BONE_MAX_FACTOR = 2.3
 TORSO_RADIUS_FACTOR = 4.0
 
@@ -421,27 +432,21 @@ SUPER_SMOOTH_MIN_CONF = 0.20
 MEDIAN3_ENABLED = True
 
 FACE_SMOOTH_ENABLED = True
-HANDS_SMOOTH_ENABLED = True
+HANDS_SMOOTH_ENABLED = False
 
 CONF_GATE_FACE = 0.20
-CONF_GATE_HAND = 0.20
+CONF_GATE_HAND = 0.50
 
 HAND_MIN_POINTS_PRESENT = 7
 MIN_HAND_RUN_FRAMES = 6
 
-DENSE_GAP_FILL_ENABLED = True
+DENSE_GAP_FILL_ENABLED = False
 DENSE_MAX_GAP_FRAMES = 8
 DENSE_MIN_RUN_FRAMES = 2
 
-DENSE_MEDIAN3_ENABLED = True
-DENSE_SUPER_SMOOTH_ENABLED = True
+DENSE_MEDIAN3_ENABLED = False
+DENSE_SUPER_SMOOTH_ENABLED = False
 DENSE_SUPER_SMOOTH_ALPHA = 0.7
-
-# --- Limb-level gap fill for BODY (arms/legs) ---
-LIMB_GAP_FILL_ENABLED = True
-LIMB_MAX_GAP_FRAMES = 6
-LIMB_MIN_END_CONF = 0.20
-LIMB_MIN_VISIBLE_JOINTS = 2
 
 
 def _snapshot_tunable_globals() -> Dict[str, Any]:
@@ -504,223 +509,6 @@ def _sum_conf(arr: Optional[List[float]], sample_step: int = 1) -> float:
         if c > 0:
             s += c
     return s
-
-
-LIMBS = {
-    "right_arm": [2, 3, 4],
-    "left_arm": [5, 6, 7],
-    "right_leg": [8, 9, 10],
-    "left_leg": [11, 12, 13],
-}
-
-TORSO_ANCHORS = [1, 2, 5, 8, 11]  # шея, плечи, бедра
-
-
-def _torso_root_scale_from_pose_arr(
-    pose_arr: Optional[List[float]], *, conf_gate: float
-) -> Optional[Tuple[Tuple[float, float], float]]:
-    """
-    Root = среднее по видимым якорям торса, Scale = оценка torso scale (у тебя уже есть _estimate_torso_scale).
-    """
-    if not isinstance(pose_arr, list) or len(pose_arr) % 3 != 0:
-        return None
-    pose = _reshape_keypoints_2d(pose_arr)
-
-    pts = []
-    for j in TORSO_ANCHORS:
-        if j >= len(pose):
-            continue
-        x, y, c = pose[j]
-        if _is_valid_xyc(x, y, c) and c >= conf_gate and not (x == 0 and y == 0):
-            pts.append((float(x), float(y)))
-
-    if len(pts) < 2:
-        # fallback: твой body_center + torso scale
-        center = _body_center_from_pose(pose_arr)
-        s = _estimate_torso_scale(pose)
-        if center is None or s is None:
-            return None
-        return (center, float(s))
-
-    rx = sum(p[0] for p in pts) / len(pts)
-    ry = sum(p[1] for p in pts) / len(pts)
-    s = _estimate_torso_scale(pose)
-    if s is None or s <= 1e-6:
-        # fallback scale: bbox anchors
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        s = max(max(xs) - min(xs), max(ys) - min(ys))
-        if s <= 1e-6:
-            return None
-
-    return (rx, ry), float(s)
-
-
-def _is_joint_visible_flat(arr: List[float], j: int, conf_gate: float) -> bool:
-    x = float(arr[3 * j + 0])
-    y = float(arr[3 * j + 1])
-    c = float(arr[3 * j + 2])
-    return (c >= conf_gate) and not (x == 0 and y == 0)
-
-
-def _limb_present(arr: Optional[List[float]], limb_joints: List[int], *, conf_gate: float, min_visible: int) -> bool:
-    if not isinstance(arr, list) or len(arr) % 3 != 0:
-        return False
-    J = len(arr) // 3
-    cnt = 0
-    for j in limb_joints:
-        if j < J and _is_joint_visible_flat(arr, j, conf_gate):
-            cnt += 1
-    return cnt >= min_visible
-
-
-def _fill_short_limb_gaps_in_body_seq(
-    pose_seq: List[Optional[List[float]]],
-    *,
-    conf_gate: float,
-    max_gap: int,
-    min_end_conf: float,
-    min_visible_joints: int,
-) -> List[Optional[List[float]]]:
-    """
-    Заполняет короткие "дыры" целиком по конечности (arm/leg).
-    Интерполяция делается в нормализованных координатах торса (root+scale),
-    затем денормализация под каждый кадр пропуска.
-    """
-    if not pose_seq:
-        return pose_seq
-
-    # найдём J
-    J = None
-    for a in pose_seq:
-        if isinstance(a, list) and len(a) % 3 == 0 and len(a) > 0:
-            J = len(a) // 3
-            break
-    if J is None:
-        return pose_seq
-
-    out = [None if a is None else list(a) for a in pose_seq]
-    T = len(out)
-
-    # заранее посчитаем torso root/scale для каждого кадра (если можно)
-    torso_rs: List[Optional[Tuple[Tuple[float, float], float]]] = [None] * T
-    for t in range(T):
-        arr = out[t]
-        if isinstance(arr, list) and len(arr) == J * 3:
-            torso_rs[t] = _torso_root_scale_from_pose_arr(arr, conf_gate=conf_gate)
-
-    def get_xyc(arr: List[float], j: int) -> Tuple[float, float, float]:
-        return float(arr[3 * j + 0]), float(arr[3 * j + 1]), float(arr[3 * j + 2])
-
-    def set_xyc(arr: List[float], j: int, x: float, y: float, c: float) -> None:
-        arr[3 * j + 0] = float(x)
-        arr[3 * j + 1] = float(y)
-        arr[3 * j + 2] = float(c)
-
-    for limb_name, joints in LIMBS.items():
-        t = 0
-        while t < T:
-            # пропуск пока конечность "есть"
-            if _limb_present(out[t], joints, conf_gate=conf_gate, min_visible=min_visible_joints):
-                t += 1
-                continue
-
-            # старт провала
-            gap_start = t
-            while t < T and (not _limb_present(out[t], joints, conf_gate=conf_gate, min_visible=min_visible_joints)):
-                t += 1
-            gap_end = t  # первый кадр после провала (или T)
-
-            gap_len = gap_end - gap_start
-            if gap_len <= 0 or gap_len > max_gap:
-                continue
-
-            left = gap_start - 1
-            right = gap_end
-
-            if left < 0 or right >= T:
-                continue
-
-            a = out[left]
-            b = out[right]
-            if not (isinstance(a, list) and isinstance(b, list)):
-                continue
-
-            # левый/правый концы должны быть "достаточно валидными" по суставам конечности
-            def end_ok(arr: List[float]) -> bool:
-                ok = 0
-                for j in joints:
-                    if j >= J:
-                        continue
-                    x, y, c = get_xyc(arr, j)
-                    if c >= min_end_conf and not (x == 0 and y == 0):
-                        ok += 1
-                return ok >= min_visible_joints
-
-            if not (end_ok(a) and end_ok(b)):
-                continue
-
-            # подготовим нормализацию по торсу для концов
-            rs_a = torso_rs[left]
-            rs_b = torso_rs[right]
-
-            # если нет торса — fallback на “в пикселях”
-            use_norm = (rs_a is not None) and (rs_b is not None)
-
-            # нормализуем точки концов
-            def norm_point(x: float, y: float, rs) -> Tuple[float, float]:
-                (rx, ry), s = rs
-                return (x - rx) / s, (y - ry) / s
-
-            def denorm_point(nx: float, ny: float, rs) -> Tuple[float, float]:
-                (rx, ry), s = rs
-                return rx + nx * s, ry + ny * s
-
-            for k in range(gap_len):
-                tt = gap_start + k
-                arr_t = out[tt]
-                if not isinstance(arr_t, list) or len(arr_t) != J * 3:
-                    continue
-
-                r = (k + 1) / (gap_len + 1)  # 0..1
-
-                rs_t = torso_rs[tt] if use_norm else None
-
-                for j in joints:
-                    if j >= J:
-                        continue
-
-                    ax, ay, ac = get_xyc(a, j)
-                    bx, by, bc = get_xyc(b, j)
-
-                    # если сустав отсутствует в одном из концов — не трогаем
-                    if (ax == 0 and ay == 0) or ac < min_end_conf:
-                        continue
-                    if (bx == 0 and by == 0) or bc < min_end_conf:
-                        continue
-
-                    conf_fill = float(min(ac, bc))
-
-                    if use_norm and rs_t is not None:
-                        nax, nay = norm_point(ax, ay, rs_a)
-                        nbx, nby = norm_point(bx, by, rs_b)
-
-                        nx = nax + (nbx - nax) * r
-                        ny = nay + (nby - nay) * r
-
-                        x, y = denorm_point(nx, ny, rs_t)
-                    else:
-                        x = ax + (bx - ax) * r
-                        y = ay + (by - ay) * r
-
-                    # пишем только если в кадре сейчас сустав реально “пустой”
-                    cx, cy, cc = get_xyc(arr_t, j)
-                    if (cx == 0 and cy == 0) or cc < conf_gate:
-                        set_xyc(arr_t, j, x, y, max(conf_fill, conf_gate))
-
-                out[tt] = arr_t
-
-    return out
 
 
 def _body_center_from_pose(pose_arr: Optional[List[float]]) -> Optional[Tuple[float, float]]:
@@ -2223,11 +2011,12 @@ def smooth_KPS_json_obj(
     for p in chosen_people:
         pose_seq.append(p.get("pose_keypoints_2d") if isinstance(p, dict) else None)
 
-    # ============================================
-    # 🔥 ИСПРАВЛЕНИЕ: ИЗМЕНЕН ПОРЯДОК!
-    # ============================================
+    if SPATIAL_OUTLIER_FIX:
+        pose_seq = [
+            _suppress_spatial_outliers_in_pose_arr(arr, conf_gate=CONF_GATE_BODY) if arr is not None else None
+            for arr in pose_seq
+        ]
 
-    # 1) СНАЧАЛА gap fill (интерполяция пропущенных кадров)
     if GAP_FILL_ENABLED:
         pose_seq = _denoise_and_fill_gaps_pose_seq(
             pose_seq,
@@ -2236,14 +2025,6 @@ def smooth_KPS_json_obj(
             max_gap=MAX_GAP_FRAMES,
         )
 
-    # 2) ПОТОМ spatial outlier fix (удаление выбросов)
-    if SPATIAL_OUTLIER_FIX:
-        pose_seq = [
-            _suppress_spatial_outliers_in_pose_arr(arr, conf_gate=CONF_GATE_BODY) if arr is not None else None
-            for arr in pose_seq
-        ]
-
-    # 3) Torso sync
     if TORSO_SYNC_ENABLED:
         pose_seq = _sync_group_appearances(
             pose_seq,
@@ -2252,7 +2033,6 @@ def smooth_KPS_json_obj(
             lookahead=TORSO_LOOKAHEAD_FRAMES,
         )
 
-    # 4) Suppress isolated joints
     pose_seq = [
         (
             _suppress_isolated_joints_in_pose_arr(arr, conf_gate=CONF_GATE_BODY, keep=TORSO_JOINTS)
@@ -2262,25 +2042,12 @@ def smooth_KPS_json_obj(
         for arr in pose_seq
     ]
 
-    # 4.5) Limb gap fill (arms/legs as whole chains)
-    if LIMB_GAP_FILL_ENABLED:
-        pose_seq = _fill_short_limb_gaps_in_body_seq(
-            pose_seq,
-            conf_gate=CONF_GATE_BODY,
-            max_gap=LIMB_MAX_GAP_FRAMES,
-            min_end_conf=LIMB_MIN_END_CONF,
-            min_visible_joints=LIMB_MIN_VISIBLE_JOINTS,
-        )
-
-    # 5) Median filter
     if MEDIAN3_ENABLED:
         pose_seq = _median3_pose_seq(pose_seq, conf_gate=CONF_GATE_BODY)
 
-    # 6) Super smooth (zero-lag EMA)
     if SUPER_SMOOTH_ENABLED:
         pose_seq = _zero_lag_ema_pose_seq(pose_seq, alpha=SUPER_SMOOTH_ALPHA, conf_gate=SUPER_SMOOTH_MIN_CONF)
 
-    # 7) Root+scale carry (когда торс пропадает при closeup)
     if ROOTSCALE_CARRY_ENABLED:
         pose_seq = _carry_pose_when_torso_missing(
             pose_seq,
@@ -2290,7 +2057,6 @@ def smooth_KPS_json_obj(
             min_anchors=CARRY_MIN_ANCHORS,
         )
 
-    # 8) Force full hip pair
     pose_seq = _force_full_torso_pair(
         pose_seq,
         conf_gate=CARRY_CONF_GATE,
@@ -2301,7 +2067,6 @@ def smooth_KPS_json_obj(
         always_fill_if_one_hip=True,
     )
 
-    # DENSE sequences (face/hands)
     face_seq: List[Optional[List[float]]] = []
     lh_seq: List[Optional[List[float]]] = []
     rh_seq: List[Optional[List[float]]] = []
@@ -2562,7 +2327,7 @@ def _draw_body(
     canvas: np.ndarray, pose: List[Tuple[float, float, float]], conf_thresh: float, xinsr_stick_scaling: bool = False
 ) -> None:
     CH, CW = canvas.shape[:2]
-    stickwidth = 4
+    stickwidth = 2
 
     valid = [(x, y, c) for (x, y, c) in pose if _valid_pt(x, y, c, conf_thresh)]
     norm = False
@@ -2626,7 +2391,7 @@ def _draw_body(
             continue
         x, y = to_px(x, y)
         col = BODY_JOINT_COLORS[j] if j < len(BODY_JOINT_COLORS) else (255, 255, 255)
-        cv2.circle(canvas, (int(x), int(y)), 4, col, thickness=-1)
+        cv2.circle(canvas, (int(x), int(y)), 2, col, thickness=-1)
 
 
 def _draw_hand(canvas: np.ndarray, hand: List[Tuple[float, float, float]], conf_thresh: float) -> None:
@@ -2647,12 +2412,12 @@ def _draw_hand(canvas: np.ndarray, hand: List[Tuple[float, float, float]], conf_
             x1, y1 = to_px(x1, y1)
             x2, y2 = to_px(x2, y2)
             bgr = _hsv_to_bgr(i / float(n_edges), 1.0, 1.0)
-            cv2.line(canvas, (int(x1), int(y1)), (int(x2), int(y2)), bgr, 2, cv2.LINE_AA)
+            cv2.line(canvas, (int(x1), int(y1)), (int(x2), int(y2)), bgr, 1, cv2.LINE_AA)
 
     for x, y, c in hand:
         if _valid_pt(x, y, c, conf_thresh):
             x, y = to_px(x, y)
-            cv2.circle(canvas, (int(x), int(y)), 4, (0, 0, 255), -1, cv2.LINE_AA)
+            cv2.circle(canvas, (int(x), int(y)), 1, (0, 0, 255), -1, cv2.LINE_AA)
 
 
 def _draw_face(canvas: np.ndarray, face: List[Tuple[float, float, float]], conf_thresh: float) -> None:
@@ -2668,7 +2433,7 @@ def _draw_face(canvas: np.ndarray, face: List[Tuple[float, float, float]], conf_
     for x, y, c in face:
         if _valid_pt(x, y, c, conf_thresh):
             x, y = to_px(x, y)
-            cv2.circle(canvas, (int(x), int(y)), 3, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(canvas, (int(x), int(y)), 0, (255, 255, 255), -1, cv2.LINE_AA)
 
 
 def _draw_pose_frame_full(
