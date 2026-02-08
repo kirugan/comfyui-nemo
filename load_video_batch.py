@@ -183,9 +183,9 @@ class LoadVideoBatchListFromDir:
         return {
             "required": {
                 "directory": ("STRING", {"default": ""}),
-                "force_rate": ("FLOAT", {"default": 0, "min": 0, "max": 120, "step": 1}),
-                "width": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 8}),
-                "height": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 8}),
+                "force_rate": ("FLOAT", {"default": 30, "min": 1, "max": 120, "step": 1}),
+                "width": ("INT", {"default": 720, "min": 1, "max": 8192, "step": 1}),
+                "height": ("INT", {"default": 1280, "min": 1, "max": 8192, "step": 1}),
             },
             "optional": {
                 "video_load_cap": ("INT", {"default": 0, "min": 0, "step": 1}),
