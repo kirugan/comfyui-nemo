@@ -60,7 +60,6 @@ def target_size(width, height, custom_width, custom_height, downscale_ratio=8):
         downscale_ratio = 8
 
     if custom_width == 0 and custom_height == 0:
-        # no resize
         new_w, new_h = width, height
     elif custom_height == 0:
         new_h = int(height * (custom_width / width))
@@ -83,18 +82,24 @@ def _read_frames_vhs_like(
     custom_width: int = 0,
     custom_height: int = 0,
     downscale_ratio: int = 8,
+    frame_load_cap: int = 0,  # <-- ВАЖНО: максимум кадров на видео. 0 = без лимита (вся длина)
 ) -> torch.Tensor:
     """
     Returns: IMAGE batch [F,H,W,3] float32 0..1
-    VHS-like:
+
+    Логика:
       - force_rate = 0 => native fps
       - else => time-based sampling to target fps
-      - optional resize with aspect rules + rounding to multiple of 8
+      - optional resize with rounding to multiple of downscale_ratio
+      - frame_load_cap:
+          0 => без лимита (все кадры по выбранной частоте)
+          N>0 => максимум N кадров (если N=1, вернет ровно 1 кадр)
     """
     if not _has_cv2:
         raise RuntimeError("OpenCV (cv2) not available. Install opencv-python.")
 
     cap = cv2.VideoCapture(video_path)
+    # grab() нужен, чтобы retrieve() отдал первый кадр сразу
     if not cap.isOpened() or not cap.grab():
         raise FileNotFoundError(f"Cannot open video: {video_path}")
 
@@ -106,19 +111,16 @@ def _read_frames_vhs_like(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
     # Sometimes CAP_PROP_* gives 0; retrieve first frame to get real shape
-    if width <= 0 or height <= 0:
-        ok, frame0 = cap.retrieve()
-        if not ok or frame0 is None:
-            cap.release()
-            raise RuntimeError(f"Cannot retrieve first frame from: {video_path}")
-        height, width = frame0.shape[:2]
-        # Put first frame back into pipeline: simplest is to start with it as "previous"
-        # We'll handle it by setting prev_frame below.
-        first_frame_bgr = frame0
-    else:
-        first_frame_bgr = None
+    # (мы его все равно читаем как первый кадр)
+    ok0, frame0 = cap.retrieve()
+    if not ok0 or frame0 is None:
+        cap.release()
+        raise RuntimeError(f"Cannot retrieve first frame from: {video_path}")
 
-    base_dt = 1.0 / fps
+    if width <= 0 or height <= 0:
+        height, width = frame0.shape[:2]
+
+    base_dt = 1.0 / float(fps)
     target_dt = base_dt if force_rate == 0 else (1.0 / float(force_rate))
 
     # compute target resize
@@ -127,48 +129,48 @@ def _read_frames_vhs_like(
 
     frames = []
 
-    # VHS time-accumulator logic
+    # time-accumulator: на старте считаем, что пора отдать первый кадр
     time_offset = target_dt
-    prev_rgb = None
 
-    # if we already have first frame retrieved above
-    if first_frame_bgr is not None:
-        frame_rgb = cv2.cvtColor(first_frame_bgr, cv2.COLOR_BGR2RGB)
+    def _process_frame(bgr):
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         if do_resize:
-            frame_rgb = cv2.resize(frame_rgb, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
-        prev_rgb = frame_rgb
+            rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+        return rgb
 
+    # Первый кадр (уже считан retrieve выше)
+    frames.append(_process_frame(frame0))
+    if frame_load_cap > 0 and len(frames) >= frame_load_cap:
+        cap.release()
+        arr = np.stack(frames, axis=0).astype(np.float32) / 255.0
+        return torch.from_numpy(arr)
+
+    # после отдачи первого кадра — сбрасываем offset
+    time_offset -= target_dt
+
+    # Далее читаем поток: grab() двигает на следующий кадр, retrieve() забирает текущий
     while cap.isOpened():
-        # advance until it's time to output a frame
+        # накапливаем время, пока не пора выдавать кадр
         if time_offset < target_dt:
             ok = cap.grab()
             if not ok:
                 break
             time_offset += base_dt
-
-        if time_offset < target_dt:
             continue
 
-        time_offset -= target_dt
-
+        # пора выдать кадр
         ok, frame_bgr = cap.retrieve()
         if not ok or frame_bgr is None:
             break
 
-        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        if do_resize:
-            frame_rgb = cv2.resize(frame_rgb, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+        frames.append(_process_frame(frame_bgr))
 
-        # emulate VHS "yield previous frame" behavior:
-        if prev_rgb is not None:
-            frames.append(prev_rgb)
-        prev_rgb = frame_rgb
+        if frame_load_cap > 0 and len(frames) >= frame_load_cap:
+            break
+
+        time_offset -= target_dt
 
     cap.release()
-
-    # add last pending frame
-    if prev_rgb is not None:
-        frames.append(prev_rgb)
 
     if len(frames) == 0:
         raise RuntimeError(f"No frames could be read from: {video_path}")
@@ -188,7 +190,11 @@ class LoadVideoBatchListFromDir:
                 "height": ("INT", {"default": 1280, "min": 1, "max": 8192, "step": 1}),
             },
             "optional": {
+                # сколько ВИДЕО грузить из папки (как было)
                 "video_load_cap": ("INT", {"default": 0, "min": 0, "step": 1}),
+                # сколько КАДРОВ на КАЖДОЕ видео (НОВОЕ)
+                # 0 = вся длина видео, 1 = один кадр, N = максимум N кадров
+                "frame_load_cap": ("INT", {"default": 0, "min": 0, "step": 1}),
                 "start_index": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "step": 1}),
                 "load_always": ("BOOLEAN", {"default": False, "label_on": "enabled", "label_off": "disabled"}),
                 "sort_method": (sort_methods,),
@@ -215,6 +221,7 @@ class LoadVideoBatchListFromDir:
         width: int = 0,
         height: int = 0,
         video_load_cap: int = 0,
+        frame_load_cap: int = 0,  # <-- новое
         start_index: int = 0,
         load_always: bool = False,
         sort_method=None,
@@ -251,7 +258,8 @@ class LoadVideoBatchListFromDir:
                 force_rate=force_rate,
                 custom_width=width,
                 custom_height=height,
-                downscale_ratio=8,  # как в VHS, кратность 8
+                downscale_ratio=8,  # кратность 8 как в VHS
+                frame_load_cap=frame_load_cap,  # <-- применяем лимит кадров
             )  # [F,H,W,3] float32 0..1
 
             f, h, w, _ = vid.shape
