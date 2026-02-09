@@ -67,6 +67,8 @@ def _default_filename(prefix: str, ext: str):
 
 
 class TSSavePoseDataAsPickle:
+    OUTPUT_NODE = True
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -79,7 +81,7 @@ class TSSavePoseDataAsPickle:
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("saved_path",)
     FUNCTION = "save"
-    CATEGORY = "TS/IO"
+    CATEGORY = "save"
 
     def save(self, pose_data, filename=""):
         out_dir = _ensure_output_dir()
@@ -110,7 +112,7 @@ class TSLoadPoseDataPickle:
     RETURN_TYPES = ("POSEDATA",)
     RETURN_NAMES = ("pose_data",)
     FUNCTION = "load"
-    CATEGORY = "TS/IO"
+    CATEGORY = "load"
 
     def load(self, file):
         if not isinstance(file, str) or not file.strip():

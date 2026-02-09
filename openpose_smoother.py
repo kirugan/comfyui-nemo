@@ -45,7 +45,7 @@ class KPSSmoothPoseDataAndRender:
     RETURN_TYPES = ("IMAGE", "POSEDATA")  # <-- ВАЖНО: именно POSEDATA
     RETURN_NAMES = ("IMAGE", "pose_data")
     FUNCTION = "run"
-    CATEGORY = "KPS"
+    CATEGORY = "posedata"
 
     def run(self, pose_data, **kwargs):
         filter_extra_people = bool(kwargs.get("filter_extra_people", True))

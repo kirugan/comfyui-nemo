@@ -206,7 +206,7 @@ class LoadVideoBatchListFromDir:
     OUTPUT_IS_LIST = (True, True, False)
 
     FUNCTION = "load_videos"
-    CATEGORY = "InspirePack/video"
+    CATEGORY = "video"
 
     @classmethod
     def IS_CHANGED(cls, **kwargs):
