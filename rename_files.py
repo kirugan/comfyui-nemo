@@ -51,21 +51,42 @@ def _safe_list_files(directory: str):
 
 
 def _format_name(index: int, digits: int, prefix: str, ext: str):
+    """
+    ext ожидается как ".png"/".jpg"/".jpeg" (с точкой).
+    ВАЖНО: underscore после номера ВСЕГДА, потом расширение как есть.
+    Пример: prefix_0001_.png
+    """
     num = str(index).zfill(digits)
-
     left = f"{prefix}_" if prefix else ""
-
-    # underscore после номера ВСЕГДА
     return f"{left}{num}_{ext}"
 
 
-def _find_next_free_name(directory, digits, prefix, ext):
-    index = 1
-    while True:
-        name = _format_name(index, digits, prefix, ext)
-        if not os.path.exists(os.path.join(directory, name)):
-            return name
-        index += 1
+def _index_taken(directory: str, digits: int, prefix: str, index: int) -> bool:
+    """
+    Проверяем, занят ли номер index ЛЮБЫМ расширением в папке.
+    Т.е. если есть prefix_0001_.png, то prefix_0001_.jpg уже нельзя.
+    """
+    num = str(index).zfill(digits)
+    left = f"{prefix}_" if prefix else ""
+    start = f"{left}{num}_"
+
+    try:
+        entries = os.listdir(directory)
+    except FileNotFoundError:
+        return False
+
+    for f in entries:
+        p = os.path.join(directory, f)
+        if os.path.isfile(p) and f.startswith(start):
+            return True
+    return False
+
+
+def _find_next_free_index(directory: str, digits: int, prefix: str, start_from: int = 1) -> int:
+    idx = max(1, int(start_from))
+    while _index_taken(directory, digits, prefix, idx):
+        idx += 1
+    return idx
 
 
 class RenameFilesInDir:
@@ -133,9 +154,10 @@ class RenameFilesInDir:
         if not inplace:
             for fname in files:
                 src = os.path.join(directory, fname)
-                _, ext = os.path.splitext(fname)
+                _, ext = os.path.splitext(fname)  # ext = ".png" / ".jpg" / ...
 
-                new_name = _find_next_free_name(output_directory, digits, prefix, ext)
+                next_idx = _find_next_free_index(output_directory, digits, prefix, start_from=1)
+                new_name = _format_name(next_idx, digits, prefix, ext)
 
                 dst = os.path.join(output_directory, new_name)
                 shutil.copy2(src, dst)
@@ -168,7 +190,8 @@ class RenameFilesInDir:
             tmp_path = os.path.join(directory, tmp)
             _, ext = os.path.splitext(original_name)
 
-            new_name = _find_next_free_name(directory, digits, prefix, ext)
+            next_idx = _find_next_free_index(directory, digits, prefix, start_from=1)
+            new_name = _format_name(next_idx, digits, prefix, ext)
 
             new_path = os.path.join(directory, new_name)
             os.rename(tmp_path, new_path)
